@@ -1,0 +1,1584 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>F1 Typer Liga</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700;800;900&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+<script>
+(function() {
+"use strict";
+
+
+const SUPABASE_URL  = 'https://cojoynmyflnshozyruvd.supabase.co';
+const SUPABASE_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImNvam95bm15Zmxuc2hvenlydXZkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODEwMzE2NzEsImV4cCI6MjA5NjYwNzY3MX0.il_BIlWzxuL7YfaGMOftDjAvRMCrZUGdowtz2IlKPec';
+
+const _sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON);
+
+const _cache = {
+  f1t_users:   [],
+  f1t_races:   [],
+  f1t_picks:   {},   
+  f1t_results: {},   
+  f1t_drivers: [],
+  f1t_bonus:   [],
+  f1t_session: null
+};
+
+function db(key) {
+  if (key === 'f1t_session') {
+    try { return JSON.parse(localStorage.getItem('f1t_session')); } catch { return null; }
+  }
+  return _cache[key] ?? null;
+}
+
+async function dbSet(key, val) {
+  if (key === 'f1t_session') {
+    localStorage.setItem('f1t_session', JSON.stringify(val));
+    _cache[key] = val;
+    return;
+  }
+  _cache[key] = val;
+  try {
+    switch(key) {
+      case 'f1t_users':   await syncUsers(val);   break;
+      case 'f1t_races':   await syncRaces(val);   break;
+      case 'f1t_picks':   await syncPicks(val);   break;
+      case 'f1t_results': await syncResults(val); break;
+      case 'f1t_drivers': await syncDrivers(val); break;
+      case 'f1t_bonus':   await syncBonus(val);   break;
+    }
+  } catch(e) { console.error('dbSet error', key, e); }
+}
+
+async function syncUsers(users) {
+  for (const u of users) {
+    await _sb.from('users').upsert({
+      id: u.id, email: u.email, name: u.name,
+      photo: u.photo||null, role: u.role,
+      dc_nick: u.dcNick||null, fortuna_id: u.fortunaId||null,
+      created_at: u.createdAt||new Date().toISOString()
+    }, { onConflict: 'id' });
+  }
+}
+
+async function syncRaces(races) {
+  
+  if (races.length) {
+    await _sb.from('races').upsert(races.map(r => ({
+      id: r.id, name: r.name, track: r.track||null,
+      deadline: r.deadline, image: r.image||null,
+      finished: r.finished||false,
+      created_at: r.createdAt||new Date().toISOString()
+    })), { onConflict: 'id' });
+  }
+  
+  const existingIds = races.map(r => r.id);
+  if (existingIds.length) {
+    await _sb.from('races').delete().not('id', 'in', `(${existingIds.map(id=>`"${id}"`).join(',')})`);
+  } else {
+    await _sb.from('races').delete().neq('id', '__never__');
+  }
+}
+
+async function syncPicks(allPicks) {
+  
+  const rows = [];
+  for (const [raceId, byUser] of Object.entries(allPicks)) {
+    for (const [userId, p] of Object.entries(byUser)) {
+      rows.push({
+        race_id: raceId, user_id: userId,
+        p1: p.p1||null, p2: p.p2||null, p3: p.p3||null,
+        fl: p.fl||null, sc: p.sc||null, dnf: p.dnf||null,
+        bonus: p.bonus||{},
+        submitted_at: p.submittedAt||new Date().toISOString()
+      });
+    }
+  }
+  if (rows.length) {
+    await _sb.from('picks').upsert(rows, { onConflict: 'race_id,user_id' });
+  }
+}
+
+async function syncResults(allResults) {
+  const rows = Object.entries(allResults).map(([raceId, r]) => ({
+    race_id: raceId,
+    p1: r.p1||null, p2: r.p2||null, p3: r.p3||null,
+    fl: r.fl||null, sc: r.sc||null, dnf: r.dnf||null,
+    bonus: r.bonus||{},
+    saved_at: r.savedAt||new Date().toISOString()
+  }));
+  if (rows.length) {
+    await _sb.from('results').upsert(rows, { onConflict: 'race_id' });
+  }
+}
+
+async function syncDrivers(drivers) {
+  
+  for (const d of drivers) {
+    if (d.photo) {
+      await _sb.from('driver_photos').upsert({ driver_id: d.id, photo: d.photo }, { onConflict: 'driver_id' });
+    }
+  }
+}
+
+async function syncBonus(questions) {
+  if (questions.length) {
+    await _sb.from('bonus_questions').upsert(questions.map(q => ({
+      id: q.id, race_id: q.raceId, text: q.text,
+      created_at: q.createdAt||new Date().toISOString()
+    })), { onConflict: 'id' });
+    
+    const ids = questions.map(q => q.id);
+    await _sb.from('bonus_questions').delete().not('id', 'in', `(${ids.map(id=>`"${id}"`).join(',')})`);
+  } else {
+    await _sb.from('bonus_questions').delete().neq('id', '__never__');
+  }
+}
+
+async function loadAllFromSupabase() {
+  const [usersRes, racesRes, picksRes, resultsRes, driversRes, bonusRes] = await Promise.all([
+    _sb.from('users').select('*'),
+    _sb.from('races').select('*').order('created_at'),
+    _sb.from('picks').select('*'),
+    _sb.from('results').select('*'),
+    _sb.from('driver_photos').select('*'),
+    _sb.from('bonus_questions').select('*').order('created_at'),
+  ]);
+
+  
+  _cache['f1t_users'] = (usersRes.data||[]).map(u => ({
+    id: u.id, email: u.email, name: u.name, photo: u.photo||'',
+    role: u.role, dcNick: u.dc_nick||'', fortunaId: u.fortuna_id||'',
+    createdAt: u.created_at
+  }));
+
+  
+  _cache['f1t_races'] = (racesRes.data||[]).map(r => ({
+    id: r.id, name: r.name, track: r.track||'',
+    deadline: r.deadline, image: r.image||'',
+    finished: r.finished, createdAt: r.created_at
+  }));
+
+  
+  const picksMap = {};
+  for (const p of (picksRes.data||[])) {
+    if (!picksMap[p.race_id]) picksMap[p.race_id] = {};
+    picksMap[p.race_id][p.user_id] = {
+      p1: p.p1, p2: p.p2, p3: p.p3, fl: p.fl, sc: p.sc,
+      dnf: p.dnf, bonus: p.bonus||{}, submittedAt: p.submitted_at
+    };
+  }
+  _cache['f1t_picks'] = picksMap;
+
+  
+  const resMap = {};
+  for (const r of (resultsRes.data||[])) {
+    resMap[r.race_id] = {
+      p1: r.p1, p2: r.p2, p3: r.p3, fl: r.fl, sc: r.sc,
+      dnf: r.dnf, bonus: r.bonus||{}, savedAt: r.saved_at
+    };
+  }
+  _cache['f1t_results'] = resMap;
+
+  
+  _cache['f1t_drivers'] = (driversRes.data||[]).map(d => ({ id: d.driver_id, photo: d.photo }));
+  
+  _cache['f1t_drivers'].forEach(sd => {
+    const d = typeof DRIVERS !== 'undefined' && DRIVERS.find(x => x.id === sd.id);
+    if (d && sd.photo) d.photo = sd.photo;
+  });
+
+  
+  _cache['f1t_bonus'] = (bonusRes.data||[]).map(q => ({
+    id: q.id, raceId: q.race_id, text: q.text, createdAt: q.created_at
+  }));
+}
+
+function subscribeRealtime() {
+  _sb.channel('f1typer-realtime')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'races' }, async () => {
+      await loadAllFromSupabase();
+      if(currentPage==='ranking') renderRanking();
+      if(currentPage==='typing') renderTypingPage();
+      if(currentPage==='home') renderHomePage();
+      startCountdown();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'picks' }, async () => {
+      await loadAllFromSupabase();
+      if(currentPage==='ranking') renderRanking();
+      if(currentPage==='typing') renderTypingPage();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'results' }, async () => {
+      await loadAllFromSupabase();
+      if(currentPage==='ranking') renderRanking();
+      if(currentPage==='typing') renderTypingPage();
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, async () => {
+      await loadAllFromSupabase();
+      if(currentPage==='admin') renderAdminUsers();
+      renderHomePage();
+    })
+    .subscribe();
+}
+
+
+const DRIVERS = [
+  {id:'norris',name:'Lando Norris',team:'McLaren',photo:''},
+  {id:'piastri',name:'Oscar Piastri',team:'McLaren',photo:''},
+  {id:'russell',name:'George Russell',team:'Mercedes',photo:''},
+  {id:'antonelli',name:'Kimi Antonelli',team:'Mercedes',photo:''},
+  {id:'leclerc',name:'Charles Leclerc',team:'Ferrari',photo:''},
+  {id:'hamilton',name:'Lewis Hamilton',team:'Ferrari',photo:''},
+  {id:'verstappen',name:'Max Verstappen',team:'Red Bull Racing',photo:''},
+  {id:'hadjar',name:'Isack Hadjar',team:'Red Bull Racing',photo:''},
+  {id:'gasly',name:'Pierre Gasly',team:'Alpine',photo:''},
+  {id:'colapinto',name:'Franco Colapinto',team:'Alpine',photo:''},
+  {id:'lawson',name:'Liam Lawson',team:'Racing Bulls',photo:''},
+  {id:'lindblad',name:'Arvid Lindblad',team:'Racing Bulls',photo:''},
+  {id:'ocon',name:'Esteban Ocon',team:'Haas',photo:''},
+  {id:'bearman',name:'Oliver Bearman',team:'Haas',photo:''},
+  {id:'sainz',name:'Carlos Sainz',team:'Williams',photo:''},
+  {id:'albon',name:'Alexander Albon',team:'Williams',photo:''},
+  {id:'hulkenberg',name:'Nico Hülkenberg',team:'Audi',photo:''},
+  {id:'bortoleto',name:'Gabriel Bortoleto',team:'Audi',photo:''},
+  {id:'perez',name:'Sergio Perez',team:'Cadillac',photo:''},
+  {id:'bottas',name:'Valtteri Bottas',team:'Cadillac',photo:''},
+  {id:'alonso',name:'Fernando Alonso',team:'Aston Martin',photo:''},
+  {id:'stroll',name:'Lance Stroll',team:'Aston Martin',photo:''}
+];
+
+const TEAMS = [...new Set(DRIVERS.map(d=>d.team))];
+const TEAM_COLORS = {
+  'McLaren':'#FF8000','Mercedes':'#27F4D2','Ferrari':'#E8002D',
+  'Red Bull Racing':'#3671C6','Alpine':'#FF87BC','Racing Bulls':'#6692FF',
+  'Haas':'#B6BABD','Williams':'#64C4FF','Audi':'#E6E6E6',
+  'Cadillac':'#333333','Aston Martin':'#358C75'
+};
+
+const INVITE_CODE = 'F1TYPER2025';
+
+const K={
+  users:'f1t_users', races:'f1t_races', picks:'f1t_picks',
+  results:'f1t_results', drivers:'f1t_drivers', bonus:'f1t_bonus',
+  session:'f1t_session'
+};
+
+let currentUser = null;
+let currentPage = 'home';
+
+function init(){
+  
+  const savedDrivers = db(K.drivers);
+  if(savedDrivers) savedDrivers.forEach(sd=>{
+    const d=DRIVERS.find(x=>x.id===sd.id);
+    if(d && sd.photo) d.photo=sd.photo;
+  });
+
+  const sess = db(K.session);
+  if(sess){
+    const users = db(K.users)||[];
+    const u = users.find(u=>u.id===sess.id);
+    if(u){
+      currentUser=u;
+      onLogin();
+      
+      const urlPage = getPageFromURL();
+      if(urlPage && urlPage !== 'login') goPage(urlPage);
+    } else goPage('login');
+  } else goPage('login');
+
+  renderHomePage();
+  startCountdown();
+  setInterval(startCountdown,1000);
+
+  
+  subscribeRealtime();
+}
+
+async function bootstrap() {
+  
+  const { data: { session } } = await _sb.auth.getSession();
+  if (session) {
+    
+    await handleSupabaseUser(session.user);
+    return;
+  }
+
+  showToast('Ładowanie…', 'success');
+  await loadAllFromSupabase();
+  init();
+}
+
+bootstrap();
+
+async function handleSupabaseUser(sbUser) {
+  await loadAllFromSupabase();
+  let users = db(K.users) || [];
+  let u = users.find(x => x.id === sbUser.id);
+
+  if (!u) {
+    const role = users.length === 0 ? 'admin' : 'typer';
+    u = {
+      id: sbUser.id,
+      email: sbUser.email,
+      name: sbUser.user_metadata?.full_name || sbUser.email,
+      photo: sbUser.user_metadata?.avatar_url || '',
+      role,
+      dcNick: '',
+      fortunaId: '',
+      createdAt: new Date().toISOString()
+    };
+    users.push(u);
+    await dbSet(K.users, users);
+    showToast(role === 'admin' ? 'Witaj Adminie! 🔴' : 'Konto utworzone ✓', 'success');
+  } else {
+    
+    const googlePhoto = sbUser.user_metadata?.avatar_url || '';
+    const hasCustomPhoto = u.photo && !u.photo.includes('googleusercontent.com') && !u.photo.includes('lh3.google');
+    if (!hasCustomPhoto && googlePhoto) {
+      u.photo = googlePhoto;
+    }
+    users[users.findIndex(x => x.id === u.id)] = u;
+    await dbSet(K.users, users);
+    showToast(`Witaj, ${u.dcNick || u.name}!`, 'success');
+  }
+
+  localStorage.setItem(K.session, JSON.stringify({ id: u.id }));
+  currentUser = u;
+  init();
+  onLogin();
+}
+
+async function doGoogleLogin() {
+  
+  const invInput = document.getElementById('inviteCodeInput');
+  const invErr = document.getElementById('inviteCodeError');
+  if (invInput && invErr) {
+    const code = invInput.value.trim().toUpperCase();
+    const validCode = window._currentInviteCode || INVITE_CODE;
+    if (code !== validCode) {
+      invErr.style.display = 'block';
+      invInput.style.borderColor = 'var(--red)';
+      return;
+    }
+    invErr.style.display = 'none';
+    invInput.style.borderColor = '';
+  }
+  const btn = document.getElementById('googleLoginBtn');
+  if (btn) { btn.disabled = true; btn.style.opacity = '0.7'; }
+  try {
+    const { error } = await _sb.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: window.location.origin + window.location.pathname
+      }
+    });
+    if (error) throw error;
+  } catch(err) {
+    console.error('Login error:', err);
+    showToast('Błąd logowania: ' + err.message, 'error');
+    if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+  }
+}
+
+let _loggingOut = false;
+
+function logout(){
+  _loggingOut = true;
+  _sb.auth.signOut().then(()=>{
+    localStorage.removeItem(K.session);
+    location.reload();
+  }).catch(()=>{
+    localStorage.removeItem(K.session);
+    location.reload();
+  });
+}
+
+_sb.auth.onAuthStateChange(async (event, session) => {
+  if (_loggingOut) return;
+  if (event === 'SIGNED_IN' && session && !currentUser) {
+    await handleSupabaseUser(session.user);
+  }
+  if (event === 'SIGNED_OUT') {
+    localStorage.removeItem(K.session);
+    location.reload();
+  }
+});
+
+function onLogin() {
+  document.getElementById('loginBtn').style.display='none';
+  const existingChip = document.getElementById('userChip');
+  if (existingChip) existingChip.remove();
+  const chip = document.createElement('div');
+  chip.className='user-chip';
+  chip.id='userChip';
+  chip.innerHTML=`
+    <img src="${currentUser.photo||''}" id="navAvatar" onerror="this.style.display='none'" style="display:${currentUser.photo?'block':'none'}">
+    <span>${currentUser.dcNick||currentUser.name}</span>
+    <span class="user-role-badge ${currentUser.role==='admin'?'role-admin':'role-typer'}">${currentUser.role==='admin'?'ADMIN':'TYPER'}</span>
+    <button onclick="logout()" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:.8rem;margin-left:.3rem">↩</button>
+  `;
+  document.getElementById('navRight').prepend(chip);
+  if(currentUser.role==='admin'){
+    document.querySelectorAll('.admin-only').forEach(el=>el.style.display='');
+  }
+  // Trigger anti-tamper for typers
+  if(typeof window._triggerAntiTamper==='function') window._triggerAntiTamper();
+  goPage('home');
+}
+
+function renderAdminPicks(){
+  const races=db(K.races)||[];
+  const allPicks=db(K.picks)||{};
+  const users=db(K.users)||[];
+  const sel=document.getElementById('picksAdminRaceSelect');
+  if(!sel) return;
+  if(sel.options.length===0||sel.dataset.loaded!=='1'){
+    sel.innerHTML=races.map(r=>`<option value="${r.id}">${r.name}</option>`).join('');
+    sel.dataset.loaded='1';
+  }
+  const raceId=sel.value;
+  const wrap=document.getElementById('picksAdminTable');
+  if(!wrap) return;
+  const racePicks=allPicks[raceId]||{};
+  const entries=Object.entries(racePicks);
+  if(!entries.length){wrap.innerHTML='<p style="color:var(--muted)">Brak wysłanych typów dla tego wyścigu.</p>';return;}
+  const driverName=id=>DRIVERS.find(d=>d.id===id)?.name||id||'–';
+  wrap.innerHTML=`
+    <div style="overflow-x:auto">
+    <table class="rank-table" style="min-width:560px">
+      <thead><tr>
+        <th>Typer</th><th>P1</th><th>P2</th><th>P3</th><th>FL</th><th>SC</th><th>DNF</th><th>Wysłano</th>
+      </tr></thead>
+      <tbody>
+      ${entries.map(([uid,p])=>{
+        const u=users.find(x=>x.id===uid);
+        return `<tr>
+          <td><div class="user-row-info">
+            ${u?.photo?`<img class="user-avatar-sm" src="${u.photo}" alt="">`:`<div class="user-avatar-sm" style="display:flex;align-items:center;justify-content:center;font-size:.8rem;background:var(--sur2)">${(u?.dcNick||u?.name||'?')[0].toUpperCase()}</div>`}
+            <span style="font-weight:600;font-size:.85rem">${u?.dcNick||u?.name||uid}</span>
+          </div></td>
+          <td style="font-size:.82rem">${driverName(p.p1)}</td>
+          <td style="font-size:.82rem">${driverName(p.p2)}</td>
+          <td style="font-size:.82rem">${driverName(p.p3)}</td>
+          <td style="font-size:.82rem">${driverName(p.fl)}</td>
+          <td style="font-size:.82rem">${p.sc||'–'}</td>
+          <td style="font-size:.82rem">${p.dnf||'–'}</td>
+          <td style="font-size:.72rem;color:var(--muted)">${new Date(p.submittedAt).toLocaleString('pl-PL',{timeZone:'Europe/Warsaw',hour:'2-digit',minute:'2-digit',day:'2-digit',month:'2-digit'})}</td>
+        </tr>`;
+      }).join('')}
+      </tbody>
+    </table></div>
+    <div style="margin-top:.5rem;font-size:.78rem;color:var(--muted)">Łącznie: ${entries.length} typ${entries.length===1?'':'ów'}</div>
+  `;
+}
+
+const PAGE_SLUGS = {
+  'home':    '/',
+  'typing':  '/typuj',
+  'ranking': '/ranking',
+  'profile': '/profil',
+  'picks':   '/typy',
+  'admin':   '/admin',
+  'login':   '/'
+};
+const SLUG_TO_PAGE = Object.fromEntries(Object.entries(PAGE_SLUGS).map(([k,v])=>[v,k]));
+
+function getPageFromURL(){
+  const path = window.location.pathname.replace(/\/+$/,'') || '/';
+  return SLUG_TO_PAGE[path] || 'home';
+}
+
+function goPage(p, pushState=true){
+  document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));
+  document.querySelectorAll('.nav-tab').forEach(x=>x.classList.remove('active'));
+  const pageEl = document.getElementById('page-'+p);
+  if(!pageEl) return;
+  pageEl.classList.add('active');
+  const tab=document.querySelector(`.nav-tab[data-page="${p}"]`);
+  if(tab) tab.classList.add('active');
+  currentPage=p;
+  
+  const slug = PAGE_SLUGS[p] || '/';
+  if(pushState && window.location.pathname !== slug){
+    history.pushState({page:p}, '', slug);
+  }
+  if(p==='ranking') renderRanking();
+  if(p==='typing') renderTypingPage();
+  if(p==='profile') renderProfile();
+  if(p==='admin') renderAdmin();
+  if(p==='picks') renderAdminPicks();
+}
+
+window.addEventListener('popstate', (e)=>{
+  const p = e.state?.page || getPageFromURL();
+  goPage(p, false);
+});
+
+document.querySelectorAll('.nav-tab').forEach(t=>{
+  t.addEventListener('click',()=>{
+    if(!currentUser&&t.dataset.page!=='home'){showToast('Zaloguj się najpierw','error');return}
+    goPage(t.dataset.page);
+  });
+});
+
+function startCountdown(){
+  const races=db(K.races)||[];
+  const now=new Date();
+  const active=races.find(r=>!r.finished && new Date(r.deadline)>now);
+  if(!active){
+    document.getElementById('cd-d').textContent='--';
+    document.getElementById('cd-h').textContent='--';
+    document.getElementById('cd-m').textContent='--';
+    document.getElementById('cd-s').textContent='--';
+    document.getElementById('nextRaceName').textContent='Brak aktywnych';
+    return;
+  }
+  document.getElementById('nextRaceName').textContent=active.name;
+  const diff = new Date(active.deadline) - now;
+  const d=Math.floor(diff/86400000);
+  const h=Math.floor((diff%86400000)/3600000);
+  const m=Math.floor((diff%3600000)/60000);
+  const s=Math.floor((diff%60000)/1000);
+  document.getElementById('cd-d').textContent=String(d).padStart(2,'0');
+  document.getElementById('cd-h').textContent=String(h).padStart(2,'0');
+  document.getElementById('cd-m').textContent=String(m).padStart(2,'0');
+  document.getElementById('cd-s').textContent=String(s).padStart(2,'0');
+}
+
+function renderHomePage(){
+  const races=db(K.races)||[];
+  const users=db(K.users)||[];
+  document.getElementById('statRaces').textContent=races.length;
+  document.getElementById('statPlayers').textContent=users.length;
+}
+
+const picks = {p1:null,p2:null,p3:null,fl:null,sc:null,dnf:'',bonus:{}};
+const pickSelections = {};
+
+function renderTypingPage(){
+  const races=db(K.races)||[];
+  const allBonus=db(K.bonus)||[];
+  const now=new Date();
+  
+  const racesReady=races.filter(r=>allBonus.some(q=>q.raceId===r.id));
+  const active=racesReady.find(r=>!r.finished && new Date(r.deadline)>now);
+  const deadlinePassed=racesReady.find(r=>!r.finished && new Date(r.deadline)<=now);
+  const raceToShow = active || deadlinePassed || (racesReady.length?racesReady[racesReady.length-1]:null);
+
+  if(!raceToShow){
+    document.getElementById('typingRaceTitle').textContent='Brak aktywnych wyścigów';
+    document.getElementById('typingForm').innerHTML='<p style="color:var(--muted)">Admin nie dodał jeszcze wyścigu lub pytań bonusowych.</p>';
+    return;
+  }
+
+  document.getElementById('typingRaceTitle').textContent=raceToShow.name;
+  const dl = new Date(raceToShow.deadline);
+  document.getElementById('typingDeadlineInfo').innerHTML=
+    `<span class="deadline-info">⏱ Deadline: ${dl.toLocaleDateString('pl-PL',{timeZone:'Europe/Warsaw'})} ${dl.toLocaleTimeString('pl-PL',{timeZone:'Europe/Warsaw',hour:'2-digit',minute:'2-digit'})} (Warszawa)</span>`;
+
+  const passed = new Date(raceToShow.deadline) <= now;
+  document.getElementById('typingDeadlinePassed').style.display=passed?'block':'none';
+
+  
+  const allPicks=db(K.picks)||{};
+  const myPick = currentUser ? (allPicks[raceToShow.id]?.[currentUser.id]) : null;
+  if(myPick){
+    picks.p1=myPick.p1;picks.p2=myPick.p2;picks.p3=myPick.p3;
+    picks.fl=myPick.fl;picks.sc=myPick.sc;picks.dnf=myPick.dnf||'';
+    picks.bonus=myPick.bonus||{};
+  } else {
+    picks.p1=null;picks.p2=null;picks.p3=null;picks.fl=null;picks.sc=null;picks.dnf='';picks.bonus={};
+  }
+
+  
+  const imgEl = raceToShow.image?`<img src="${raceToShow.image}" class="race-img-full" alt="${raceToShow.name}">`:'';
+
+  
+  ['p1','p2','p3','fl'].forEach(slot=>{
+    const wrap=document.getElementById('teamGrid-'+slot);
+    if(!wrap) return;
+    wrap.innerHTML='';
+    TEAMS.forEach(team=>{
+      const teamDrivers=DRIVERS.filter(d=>d.team===team);
+      const sec=document.createElement('div');
+      sec.className='team-section';
+      const color=TEAM_COLORS[team]||'#888';
+      sec.innerHTML=`
+        <div class="team-header" onclick="toggleTeam(this)">
+          <div style="width:10px;height:24px;background:${color};border-radius:2px;flex-shrink:0"></div>
+          <span class="team-name">${team}</span>
+          <span style="font-size:.7rem;color:var(--muted);margin-left:auto">▼</span>
+        </div>
+        <div class="team-body">
+          ${teamDrivers.map(d=>`
+            <div class="driver-card ${picks[slot]===d.id?'selected':''}" 
+                 id="dc-${slot}-${d.id}"
+                 onclick="pickDriver('${slot}','${d.id}')">
+              ${picks[slot]===d.id?'<div class="selected-check">✓</div>':''}
+              <div class="driver-photo-wrap">
+                ${d.photo?`<img class="driver-photo" src="${d.photo}" alt="${d.name}" onerror="this.style.display='none'">`
+                  :`<div class="driver-photo" style="display:flex;align-items:center;justify-content:center;font-size:1.4rem;background:var(--sur2)">${d.name[0]}</div>`}
+              </div>
+              <div class="driver-name">${d.name}</div>
+              <div class="driver-team" style="color:${color}">${team}</div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+      wrap.appendChild(sec);
+    });
+    const selEl=document.getElementById('selected-'+slot);
+    if(selEl){
+      const d=DRIVERS.find(x=>x.id===picks[slot]);
+      selEl.textContent=d?`✓ Wybrano: ${d.name}`:'Nie wybrano';
+      selEl.style.color=d?'#00c853':'var(--muted)';
+    }
+  });
+
+  
+  document.querySelectorAll('[data-field="sc"]').forEach(btn=>{
+    btn.classList.toggle('sel',btn.dataset.val===picks.sc);
+  });
+
+  
+  const dnfSel=document.getElementById('pick-dnf');
+  if(dnfSel) dnfSel.value=picks.dnf||'';
+
+  
+  renderBonusQuestionsForRace(raceToShow.id);
+
+  
+  document.getElementById('submitPicksBtn').disabled=passed;
+  document.getElementById('submitPicksBtn').style.opacity=passed?.5:1;
+
+  if(imgEl){
+    const title=document.getElementById('typingRaceTitle');
+    if(title && !document.getElementById('raceImgTyping')){
+      const imgDiv=document.createElement('div');
+      imgDiv.id='raceImgTyping';
+      imgDiv.innerHTML=imgEl;
+      title.parentNode.insertBefore(imgDiv,title.nextSibling.nextSibling);
+    }
+  }
+}
+
+function toggleTeam(header){
+  const body=header.nextElementSibling;
+  body.classList.toggle('open');
+  const arr=header.querySelector('span:last-child');
+  if(arr) arr.textContent=body.classList.contains('open')?'▲':'▼';
+}
+
+function pickDriver(slot,driverId){
+  const races=db(K.races)||[];
+  const now=new Date();
+  const raceToShow=races.find(r=>!r.finished&&new Date(r.deadline)>now)||
+    races.find(r=>!r.finished&&new Date(r.deadline)<=now)||
+    (races.length?races[races.length-1]:null);
+  if(raceToShow && new Date(raceToShow.deadline)<=now){
+    showToast('Deadline minął — nie można zmieniać typów','error');return;
+  }
+  
+  if(picks[slot]){
+    const old=document.getElementById(`dc-${slot}-${picks[slot]}`);
+    if(old){old.classList.remove('selected');const c=old.querySelector('.selected-check');if(c)c.remove();}
+  }
+  picks[slot]=driverId;
+  const card=document.getElementById(`dc-${slot}-${driverId}`);
+  if(card){
+    card.classList.add('selected');
+    if(!card.querySelector('.selected-check')){
+      const chk=document.createElement('div');chk.className='selected-check';chk.textContent='✓';
+      card.appendChild(chk);
+    }
+  }
+  const d=DRIVERS.find(x=>x.id===driverId);
+  const selEl=document.getElementById('selected-'+slot);
+  if(selEl&&d){selEl.textContent=`✓ Wybrano: ${d.name}`;selEl.style.color='#00c853';}
+}
+
+function pickRadio(btn){
+  const field=btn.dataset.field;
+  document.querySelectorAll(`[data-field="${field}"]`).forEach(b=>b.classList.remove('sel'));
+  btn.classList.add('sel');
+  if(field==='sc') picks.sc=btn.dataset.val;
+  else if(field.startsWith('bonus_')){
+    const qid=field.replace('bonus_','');
+    picks.bonus[qid]=btn.dataset.val;
+  }
+}
+
+function renderBonusQuestionsForRace(raceId){
+  const allBonus=db(K.bonus)||[];
+  const raceBonus=allBonus.filter(q=>q.raceId===raceId);
+  const wrap=document.getElementById('bonusQuestionsWrap');
+  if(!wrap) return;
+  wrap.innerHTML='';
+  raceBonus.forEach(q=>{
+    const div=document.createElement('div');
+    div.className='form-group';
+    const saved=picks.bonus[q.id]||'';
+    div.innerHTML=`
+      <label class="form-label">🎯 ${q.text}</label>
+      <input type="text" class="form-input" id="bonusinput-${q.id}" value="${saved.replace(/"/g,'&quot;')}" placeholder="Twoja odpowiedź..." oninput="picks.bonus['${q.id}']=this.value">
+    `;
+    wrap.appendChild(div);
+  });
+}
+
+async function submitPicks(){
+  if(!currentUser){showToast('Zaloguj się najpierw','error');return;}
+  const races=db(K.races)||[];
+  const now=new Date();
+  const raceToShow=races.find(r=>!r.finished&&new Date(r.deadline)>now)||
+    (races.length?races[races.length-1]:null);
+  if(!raceToShow){showToast('Brak aktywnego wyścigu','error');return;}
+  if(new Date(raceToShow.deadline)<=now){showToast('Deadline minął','error');return;}
+  if(!picks.p1||!picks.p2||!picks.p3){showToast('Wybierz P1, P2 i P3','error');return;}
+
+  const btn=document.getElementById('submitPicksBtn');
+  if(btn){btn.disabled=true;btn.textContent='⏳ Zapisywanie...';}
+  const allPicks=db(K.picks)||{};
+  if(!allPicks[raceToShow.id]) allPicks[raceToShow.id]={};
+  allPicks[raceToShow.id][currentUser.id]={
+    ...picks,dnf:document.getElementById('pick-dnf').value,
+    submittedAt:new Date().toISOString()
+  };
+  try {
+    await dbSet(K.picks,allPicks);
+    goPage('home');
+    setTimeout(()=>showToast('✅ Oddano typy! Powodzenia! 🏎','success'),150);
+  } catch(e) {
+    showToast('Błąd zapisu: '+e.message,'error');
+  } finally {
+    if(btn){btn.disabled=false;btn.textContent='💾 Zapisz typy';}
+  }
+}
+
+function renderRanking(){
+  const races=db(K.races)||[];
+  const allPicks=db(K.picks)||{};
+  const allResults=db(K.results)||{};
+  const users=db(K.users)||[];
+  const wrap=document.getElementById('rankingList');
+  if(!wrap) return;
+  wrap.innerHTML='';
+
+  if(!races.length){wrap.innerHTML='<p style="color:var(--muted)">Brak wyścigów.</p>';return;}
+
+  races.forEach(race=>{
+    const result=allResults[race.id];
+    const racePicks=allPicks[race.id]||{};
+
+    
+    const scores=[];
+    users.forEach(u=>{
+      const p=racePicks[u.id];
+      if(!p) return;
+      let pts=0,breakdown={};
+      if(result){
+        const hitP1=p.p1===result.p1;
+        const hitP2=p.p2===result.p2;
+        const hitP3=p.p3===result.p3;
+
+        
+        if(hitP1&&hitP2&&hitP3){
+          pts+=8; breakdown.podium='Pełne podium +8';
+        } else if(hitP1&&hitP2){
+          pts+=5; breakdown.podium='P1+P2 +5';
+        } else if(hitP1&&hitP3){
+          pts+=5; breakdown.podium='P1+P3 +5';
+        } else if(hitP2&&hitP3){
+          pts+=4; breakdown.podium='P2+P3 +4';
+        } else {
+          if(hitP1){pts+=3; breakdown.p1='P1 +3';}
+          if(hitP2){pts+=2; breakdown.p2='P2 +2';}
+          if(hitP3){pts+=2; breakdown.p3='P3 +2';}
+        }
+
+        if(p.fl===result.fl){pts+=2;breakdown.fl='Fastest Lap +2';}
+        if(p.sc===result.sc){pts+=1;breakdown.sc='Safety Car +1';}
+        if(p.dnf===result.dnf){pts+=1;breakdown.dnf='DNF +1';}
+
+        
+        const allBonus=db(K.bonus)||[];
+        const raceBonus=allBonus.filter(q=>q.raceId===race.id);
+        raceBonus.forEach(q=>{
+          if(result.bonus?.[q.id] && p.bonus?.[q.id]){
+            if(p.bonus[q.id].trim().toLowerCase()===result.bonus[q.id].trim().toLowerCase()){
+              pts+=2; breakdown['bonus_'+q.id]='Bonus +2';
+            }
+          }
+        });
+      }
+      scores.push({user:u,pts,submittedAt:p.submittedAt,breakdown,picks:p});
+    });
+
+    scores.sort((a,b)=>b.pts-a.pts||new Date(a.submittedAt)-new Date(b.submittedAt));
+
+    const acc=document.createElement('div');
+    acc.className='race-accordion';
+    const statusTag=race.finished?'<span class="tag tag-done">Zakończony</span>':
+      (new Date(race.deadline)>new Date()?'<span class="tag tag-upcoming">Aktywny</span>':'<span class="tag tag-done">Deadline minął</span>');
+    acc.innerHTML=`
+      <div class="race-header" onclick="toggleRaceAcc(this)">
+        <div>
+          <div class="race-name">${race.name}</div>
+          <div class="race-meta">${race.track||''} ${statusTag}</div>
+        </div>
+        ${race.image?`<img src="${race.image}" class="race-img-thumb" alt="">`:''}
+        <span style="color:var(--muted);font-size:.8rem;margin-left:auto">▼</span>
+      </div>
+      <div class="race-body" id="rbody-${race.id}">
+        ${race.image?`<img src="${race.image}" class="race-img-full" alt="${race.name}">`:''}
+        ${scores.length?`
+        <table class="rank-table">
+          <thead><tr>
+            <th>Poz.</th><th>Typer</th><th>Punkty</th><th>Nagroda</th><th>Typy</th>
+          </tr></thead>
+          <tbody>
+          ${scores.map((s,i)=>`
+            <tr onclick="showPicks('${race.id}','${s.user.id}')">
+              <td class="pos-num ${i===0?'pos-1':i===1?'pos-2':i===2?'pos-3':''}">${i+1}</td>
+              <td>
+                <div class="user-row-info">
+                  ${s.user.photo?`<img class="user-avatar-sm" src="${s.user.photo}" alt="">`
+                    :`<div class="user-avatar-sm" style="display:flex;align-items:center;justify-content:center;font-size:.8rem;background:var(--sur2)">${(s.user.dcNick||s.user.name||'?')[0].toUpperCase()}</div>`}
+                  <div>
+                    <div style="font-weight:600;font-size:.85rem">${s.user.dcNick||s.user.name}</div>
+                    ${s.user.fortunaId?`<div style="font-size:.7rem;color:var(--muted)">Fortuna: ${s.user.fortunaId}</div>`:''}
+                  </div>
+                </div>
+              </td>
+              <td><span class="pts-badge">${s.pts} pkt</span></td>
+              <td>${getPrizeTag(i+1)}</td>
+              <td><button class="btn btn-ghost btn-sm">👁</button></td>
+            </tr>
+          `).join('')}
+          </tbody>
+        </table>`:'<p style="color:var(--muted);font-size:.85rem">Brak typów dla tego wyścigu.</p>'}
+      </div>
+    `;
+    wrap.appendChild(acc);
+  });
+}
+
+function toggleRaceAcc(header){
+  const b=header.nextElementSibling;
+  b.classList.toggle('open');
+  const arr=header.querySelector('span:last-child');
+  if(arr) arr.textContent=b.classList.contains('open')?'▲':'▼';
+}
+
+function getPrizeTag(pos){
+  if(pos===1) return '<span class="prize-tag pt-gold">🥇 200 zł FB</span>';
+  if(pos===2) return '<span class="prize-tag pt-silver">🥈 100 zł FB</span>';
+  if(pos===3) return '<span class="prize-tag pt-bronze">🥉 100 zł FB</span>';
+  if(pos===4||pos===5) return '<span class="prize-tag pt-mid">50 zł FB</span>';
+  if(pos>=6&&pos<=10) return '<span class="prize-tag pt-coins">5 000 Coins</span>';
+  return '';
+}
+
+function showPicks(raceId,userId){
+  const allPicks=db(K.picks)||{};
+  const allResults=db(K.results)||{};
+  const races=db(K.races)||[];
+  const users=db(K.users)||[];
+  const p=allPicks[raceId]?.[userId];
+  const result=allResults[raceId];
+  const race=races.find(r=>r.id===raceId);
+  const user=users.find(u=>u.id===userId);
+  if(!p){showToast('Brak typów','error');return;}
+
+  document.getElementById('picksModalTitle').textContent=`Typy: ${user?.dcNick||user?.name||userId}`;
+
+  const driverName=id=>DRIVERS.find(d=>d.id===id)?.name||id||'–';
+  const check=(val,correct)=>result?(val===correct?'✅':'❌'):'–';
+
+  const allBonus=db(K.bonus)||[];
+  const raceBonus=allBonus.filter(q=>q.raceId===raceId);
+
+  document.getElementById('picksModalContent').innerHTML=`
+    <div class="pick-row"><span class="pick-label">P1</span><span class="pick-val">${driverName(p.p1)} <span style="color:var(--muted)">${check(p.p1,result?.p1)}</span></span></div>
+    <div class="pick-row"><span class="pick-label">P2</span><span class="pick-val">${driverName(p.p2)} <span style="color:var(--muted)">${check(p.p2,result?.p2)}</span></span></div>
+    <div class="pick-row"><span class="pick-label">P3</span><span class="pick-val">${driverName(p.p3)} <span style="color:var(--muted)">${check(p.p3,result?.p3)}</span></span></div>
+    <div class="pick-row"><span class="pick-label">Fastest Lap</span><span class="pick-val">${driverName(p.fl)} <span style="color:var(--muted)">${check(p.fl,result?.fl)}</span></span></div>
+    <div class="pick-row"><span class="pick-label">Safety Car</span><span class="pick-val">${p.sc||'–'} <span style="color:var(--muted)">${result?check(p.sc,result.sc):''}</span></span></div>
+    <div class="pick-row"><span class="pick-label">DNF</span><span class="pick-val">${p.dnf||'–'} <span style="color:var(--muted)">${result?check(p.dnf,result.dnf):''}</span></span></div>
+    ${raceBonus.map(q=>`
+      <div class="pick-row">
+        <span class="pick-label">🎯 ${q.text}</span>
+        <span class="pick-val">${p.bonus?.[q.id]||'–'} <span style="color:var(--muted)">${result?.bonus?check(p.bonus?.[q.id],result.bonus[q.id]):''}</span></span>
+      </div>
+    `).join('')}
+    <div class="pick-row" style="border-top:1px solid var(--border);margin-top:.5rem">
+      <span class="pick-label">Wysłano</span>
+      <span style="font-size:.78rem;color:var(--muted)">${new Date(p.submittedAt).toLocaleString('pl-PL',{timeZone:'Europe/Warsaw'})}</span>
+    </div>
+  `;
+  openModal('picksModal');
+}
+
+function lockProfileFields(){
+  const dcNick=document.getElementById('profileDcNick');
+  const fortunaId=document.getElementById('profileFortunaId');
+  const btn=document.getElementById('saveProfileBtn');
+  if(currentUser.dcNick){
+    dcNick.disabled=true;dcNick.style.opacity='.5';dcNick.style.cursor='not-allowed';
+    document.getElementById('dcNickLockInfo').style.display='block';
+  }
+  if(currentUser.fortunaId){
+    fortunaId.disabled=true;fortunaId.style.opacity='.5';fortunaId.style.cursor='not-allowed';
+    document.getElementById('fortunaIdLockInfo').style.display='block';
+  }
+  
+  if(currentUser.dcNick && currentUser.fortunaId && currentUser.role!=='admin'){
+    btn.style.display='none';
+  }
+}
+
+function renderProfile(){
+  if(!currentUser) return;
+  document.getElementById('profileEmailDisplay').textContent=currentUser.email;
+  document.getElementById('profileRoleDisplay').textContent=currentUser.role==='admin'?'🔴 Administrator':'🔵 Typer';
+  document.getElementById('profileDcNick').value=currentUser.dcNick||'';
+  document.getElementById('profileFortunaId').value=currentUser.fortunaId||'';
+  lockProfileFields();
+  if(currentUser.photo){
+    const ap=document.getElementById('avatarPreview');
+    ap.innerHTML=`<img src="${currentUser.photo}" style="width:100%;height:100%;object-fit:cover">`;
+  }
+  
+  const allPicks=db(K.picks)||{};
+  const allResults=db(K.results)||{};
+  const races=db(K.races)||[];
+  let totalPts=0,racesDone=0;
+  races.forEach(r=>{
+    if(allResults[r.id]&&allPicks[r.id]?.[currentUser.id]) racesDone++;
+  });
+  document.getElementById('profileStats').innerHTML=`
+    <div style="background:var(--sur2);padding:.75rem;border-radius:4px;text-align:center">
+      <div style="font-family:'Barlow Condensed',sans-serif;font-size:1.5rem;font-weight:900">${racesDone}</div>
+      <div style="font-size:.7rem;color:var(--muted);text-transform:uppercase;letter-spacing:.1em">Wyścigi</div>
+    </div>
+    <div style="background:var(--sur2);padding:.75rem;border-radius:4px;text-align:center">
+      <div style="font-family:'Barlow Condensed',sans-serif;font-size:1.5rem;font-weight:900;color:var(--red)">${currentUser.dcNick?'✓':'–'}</div>
+      <div style="font-size:.7rem;color:var(--muted);text-transform:uppercase;letter-spacing:.1em">Nick DC</div>
+    </div>
+    <div style="background:var(--sur2);padding:.75rem;border-radius:4px;text-align:center">
+      <div style="font-family:'Barlow Condensed',sans-serif;font-size:1.5rem;font-weight:900;color:#f5a623">${currentUser.role==='admin'?'ADMIN':'TYPER'}</div>
+      <div style="font-size:.7rem;color:var(--muted);text-transform:uppercase;letter-spacing:.1em">Ranga</div>
+    </div>
+  `;
+}
+
+function saveProfile(){
+  const dcInput=document.getElementById('profileDcNick');
+  const fortunaInput=document.getElementById('profileFortunaId');
+  if(!currentUser.dcNick || currentUser.role==='admin') currentUser.dcNick=dcInput.value.trim();
+  if(!currentUser.fortunaId || currentUser.role==='admin') currentUser.fortunaId=fortunaInput.value.trim();
+  const users=db(K.users)||[];
+  const idx=users.findIndex(u=>u.id===currentUser.id);
+  if(idx>=0){users[idx]=currentUser;dbSet(K.users,users);}
+  
+  const chip=document.getElementById('userChip');
+  if(chip){const span=chip.querySelector('span:first-of-type');if(span)span.textContent=currentUser.dcNick||currentUser.name;}
+  showToast('Profil zapisany ✓','success');
+  lockProfileFields();
+}
+
+async function uploadAvatar(input){
+  const file=input.files[0];
+  if(!file) return;
+  const ap=document.getElementById('avatarPreview');
+  ap.innerHTML=`<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:.7rem;color:var(--muted)">⏳ Wysyłanie...</div>`;
+  try {
+    const ext = file.name.split('.').pop();
+    const path = `avatars/${currentUser.id}.${ext}`;
+    const { error: upErr } = await _sb.storage.from('photos').upload(path, file, { upsert: true, contentType: file.type });
+    if(upErr) throw upErr;
+    const { data } = _sb.storage.from('photos').getPublicUrl(path);
+    const url = data.publicUrl + '?t=' + Date.now();
+    currentUser.photo = url;
+    ap.innerHTML=`<img src="${url}" style="width:100%;height:100%;object-fit:cover">`;
+    const na=document.getElementById('navAvatar');
+    if(na){na.src=url;na.style.display='block';}
+    const users=db(K.users)||[];
+    const idx=users.findIndex(u=>u.id===currentUser.id);
+    if(idx>=0){users[idx]=currentUser;await dbSet(K.users,users);}
+    showToast('Zdjęcie zaktualizowane ✓','success');
+  } catch(e) {
+    console.error('Avatar upload error:', e);
+    showToast('Błąd uploadu: '+e.message,'error');
+    ap.innerHTML=`<span id="avatarPlaceholder">Kliknij<br>aby dodać<br>zdjęcie</span>`;
+  }
+}
+
+function renderAdmin(){
+  document.querySelectorAll('.admin-tab').forEach(t=>{
+    t.addEventListener('click',()=>{
+      document.querySelectorAll('.admin-tab').forEach(x=>x.classList.remove('active'));
+      document.querySelectorAll('.admin-panel').forEach(x=>x.classList.remove('active'));
+      t.classList.add('active');
+      document.getElementById('apanel-'+t.dataset.atab).classList.add('active');
+      if(t.dataset.atab==='races') renderAdminRaces();
+      if(t.dataset.atab==='results') renderAdminResults();
+      if(t.dataset.atab==='drivers') renderAdminDrivers();
+      if(t.dataset.atab==='bonus') renderAdminBonus();
+      if(t.dataset.atab==='users') renderAdminUsers();
+    });
+  });
+  renderAdminRaces();
+}
+
+function addRace(){
+  const name=document.getElementById('newRaceName').value.trim();
+  const track=document.getElementById('newRaceTrack').value.trim();
+  const deadline=document.getElementById('newRaceDeadline').value;
+  const imgUrl=document.getElementById('newRaceImgUrl').value.trim();
+  if(!name||!deadline){showToast('Podaj nazwę i deadline','error');return;}
+  const races=db(K.races)||[];
+  races.push({id:'race_'+Date.now(),name,track,deadline,image:imgUrl,finished:false,createdAt:new Date().toISOString()});
+  dbSet(K.races,races);
+  document.getElementById('newRaceName').value='';
+  document.getElementById('newRaceTrack').value='';
+  document.getElementById('newRaceDeadline').value='';
+  document.getElementById('newRaceImgUrl').value='';
+  renderAdminRaces();
+  renderHomePage();
+  showToast('Wyścig dodany ✓','success');
+}
+
+function raceImgFromFile(input){
+  const file=input.files[0];
+  if(!file) return;
+  const reader=new FileReader();
+  reader.onload=e=>document.getElementById('newRaceImgUrl').value=e.target.result;
+  reader.readAsDataURL(file);
+}
+
+function renderAdminRaces(){
+  const races=db(K.races)||[];
+  const allBonus=db(K.bonus)||[];
+  const wrap=document.getElementById('adminRaceList');
+  if(!wrap) return;
+  wrap.innerHTML=races.length?'':`<p style="color:var(--muted)">Brak wyścigów.</p>`;
+  races.forEach(r=>{
+    const raceBonus=allBonus.filter(q=>q.raceId===r.id);
+    const div=document.createElement('div');
+    div.className='race-admin-row';
+    const dl=new Date(r.deadline);
+    div.innerHTML=`
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:.5rem;flex-wrap:wrap">
+        <div>
+          <div style="font-family:'Barlow Condensed',sans-serif;font-weight:800;font-size:1rem;text-transform:uppercase">${r.name}</div>
+          <div style="font-size:.78rem;color:var(--muted)">${r.track||''}</div>
+          <div style="font-size:.75rem;color:var(--muted);margin-top:.2rem">Deadline: ${dl.toLocaleString('pl-PL',{timeZone:'Europe/Warsaw'})} (Warszawa)</div>
+        </div>
+        <div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
+          <span class="${r.finished?'tag tag-done':'tag tag-active'}">${r.finished?'Zakończony':'Aktywny'}</span>
+          <button class="btn btn-ghost btn-sm" onclick="toggleRaceFinished('${r.id}')">${r.finished?'↩ Cofnij':'✅ Zakończ'}</button>
+          <button class="btn btn-ghost btn-sm" onclick="deleteRace('${r.id}')">🗑</button>
+        </div>
+      </div>
+      ${r.image?`<img src="${r.image}" style="width:100%;max-height:120px;object-fit:cover;border-radius:3px;margin-top:.75rem;border:1px solid var(--border)" alt="">`:''}
+      <div style="margin-top:.6rem">
+        <label style="font-size:.72rem;color:var(--muted)">Zmień zdjęcie (URL):</label>
+        <div style="display:flex;gap:.5rem;margin-top:.3rem">
+          <input type="text" class="form-input" id="raceImg-${r.id}" value="${r.image||''}" style="flex:1;font-size:.8rem" placeholder="URL lub prześlij plik">
+          <input type="file" accept="image/*" style="display:none" id="raceImgFile-${r.id}" onchange="raceImgFileAdmin(this,'${r.id}')">
+          <button class="btn btn-ghost btn-sm" onclick="document.getElementById('raceImgFile-${r.id}').click()">📁</button>
+          <button class="btn btn-ghost btn-sm" onclick="updateRaceImage('${r.id}')">💾</button>
+        </div>
+      </div>
+      <div style="margin-top:.6rem">
+        <label style="font-size:.72rem;color:var(--muted)">Zmień deadline:</label>
+        <div style="display:flex;gap:.5rem;margin-top:.3rem">
+          <input type="datetime-local" class="form-input" id="raceDl-${r.id}" value="${r.deadline}" style="flex:1;font-size:.8rem">
+          <button class="btn btn-ghost btn-sm" onclick="updateRaceDeadline('${r.id}')">💾</button>
+        </div>
+      </div>
+
+      
+      <div style="margin-top:1rem;border-top:1px solid var(--border);padding-top:.75rem">
+        <div style="font-size:.75rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin-bottom:.6rem">🎯 Pytania bonusowe</div>
+        <div id="bonusInline-${r.id}" style="margin-bottom:.6rem">
+          ${raceBonus.length ? raceBonus.map(q=>`
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.4rem .6rem;background:var(--bg3);border-radius:3px;margin-bottom:.3rem;font-size:.82rem">
+              <span>🎯 ${q.text}</span>
+              <button class="btn btn-ghost btn-sm" onclick="deleteBonusQ('${q.id}')">🗑</button>
+            </div>
+          `).join('') : '<p style="font-size:.78rem;color:var(--muted)">Brak pytań bonusowych.</p>'}
+        </div>
+        <div style="display:flex;gap:.5rem">
+          <input type="text" class="form-input" id="inlineBonusQ-${r.id}" placeholder="Treść pytania bonusowego..." style="flex:1;font-size:.82rem">
+          <button class="btn btn-red btn-sm" onclick="addInlineBonusQ('${r.id}')">➕</button>
+        </div>
+      </div>
+    `;
+    wrap.appendChild(div);
+  });
+}
+
+function raceImgFileAdmin(input,raceId){
+  const file=input.files[0];if(!file)return;
+  const reader=new FileReader();
+  reader.onload=e=>{
+    document.getElementById('raceImg-'+raceId).value=e.target.result;
+    updateRaceImage(raceId);
+  };
+  reader.readAsDataURL(file);
+}
+
+function updateRaceImage(raceId){
+  const val=document.getElementById('raceImg-'+raceId).value.trim();
+  const races=db(K.races)||[];
+  const r=races.find(x=>x.id===raceId);
+  if(r){r.image=val;dbSet(K.races,races);renderAdminRaces();showToast('Zdjęcie zaktualizowane','success');}
+}
+
+function updateRaceDeadline(raceId){
+  const val=document.getElementById('raceDl-'+raceId).value;
+  const races=db(K.races)||[];
+  const r=races.find(x=>x.id===raceId);
+  if(r){r.deadline=val;dbSet(K.races,races);renderAdminRaces();showToast('Deadline zaktualizowany','success');}
+}
+
+function toggleRaceFinished(id){
+  const races=db(K.races)||[];
+  const r=races.find(x=>x.id===id);
+  if(r){r.finished=!r.finished;dbSet(K.races,races);renderAdminRaces();}
+}
+
+async function deleteRace(id){
+  if(!confirm('Usunąć wyścig?')) return;
+  if(!currentUser||currentUser.role!=='admin'){showToast('Brak uprawnień','error');return;}
+  const {error}=await _sb.rpc('admin_delete_race',{race_id:id});
+  if(error){showToast('Błąd: '+error.message,'error');return;}
+  _cache['f1t_races']=(_cache['f1t_races']||[]).filter(r=>r.id!==id);
+  renderAdminRaces();showToast('Wyścig usunięty','success');
+}
+
+function renderAdminResults(){
+  const races=db(K.races)||[];
+  const sel=document.getElementById('resultRaceSelect');
+  if(!sel) return;
+  sel.innerHTML=`<option value="">Wybierz wyścig...</option>`+
+    races.map(r=>`<option value="${r.id}">${r.name}</option>`).join('');
+}
+
+function loadResultForm(){
+  const raceId=document.getElementById('resultRaceSelect').value;
+  if(!raceId){document.getElementById('resultForm').style.display='none';return;}
+  document.getElementById('resultForm').style.display='block';
+  const opts=`<option value="">Wybierz...</option>`+DRIVERS.map(d=>`<option value="${d.id}">${d.name} (${d.team})</option>`).join('');
+  ['res-p1','res-p2','res-p3','res-fl'].forEach(id=>{document.getElementById(id).innerHTML=opts;});
+
+  
+  const allResults=db(K.results)||{};
+  const existing=allResults[raceId];
+  if(existing){
+    ['p1','p2','p3','fl'].forEach(f=>{
+      const el=document.getElementById('res-'+f);
+      if(el&&existing[f]) el.value=existing[f];
+    });
+    if(existing.sc) document.getElementById('res-sc').value=existing.sc;
+    if(existing.dnf) document.getElementById('res-dnf').value=existing.dnf;
+  }
+
+  
+  const allBonus=db(K.bonus)||[];
+  const raceBonus=allBonus.filter(q=>q.raceId===raceId);
+  const resBonusFields=document.getElementById('resBonusFields');
+  resBonusFields.innerHTML=raceBonus.map(q=>`
+    <div class="form-group">
+      <label class="form-label">🎯 Wynik: ${q.text}</label>
+      <input type="text" class="form-input" id="resbonus-${q.id}" value="${existing?.bonus?.[q.id]||''}" placeholder="Poprawna odpowiedź...">
+    </div>
+  `).join('');
+}
+
+function saveResults(){
+  const raceId=document.getElementById('resultRaceSelect').value;
+  if(!raceId){showToast('Wybierz wyścig','error');return;}
+  const allResults=db(K.results)||{};
+  const allBonus=db(K.bonus)||[];
+  const raceBonus=allBonus.filter(q=>q.raceId===raceId);
+  const bonusRes={};
+  raceBonus.forEach(q=>{
+    const v=document.getElementById('resbonus-'+q.id)?.value;
+    if(v) bonusRes[q.id]=v;
+  });
+  allResults[raceId]={
+    p1:document.getElementById('res-p1').value,
+    p2:document.getElementById('res-p2').value,
+    p3:document.getElementById('res-p3').value,
+    fl:document.getElementById('res-fl').value,
+    sc:document.getElementById('res-sc').value,
+    dnf:document.getElementById('res-dnf').value,
+    bonus:bonusRes,
+    savedAt:new Date().toISOString()
+  };
+  dbSet(K.results,allResults);
+  
+  const races=db(K.races)||[];
+  const r=races.find(x=>x.id===raceId);
+  if(r){r.finished=true;dbSet(K.races,races);}
+  showToast('Wyniki zapisane i punkty obliczone ✓','success');
+  renderAdminRaces();
+  
+  if(currentPage==='ranking') renderRanking();
+}
+
+function renderAdminDrivers(){
+  const wrap=document.getElementById('driverAdminList');
+  if(!wrap) return;
+  wrap.innerHTML='';
+  DRIVERS.forEach(d=>{
+    const row=document.createElement('div');
+    row.className='driver-admin-row';
+    row.style.cursor='pointer';
+    row.onclick=()=>openDriverPhotoModal(d.id);
+    row.innerHTML=`
+      ${d.photo?`<img class="driver-admin-avatar" src="${d.photo}" alt="${d.name}" onerror="this.src=''">`
+        :`<div class="driver-admin-avatar" style="display:flex;align-items:center;justify-content:center;font-size:1rem;background:var(--bg3);border-radius:50%">${d.name[0]}</div>`}
+      <div>
+        <div style="font-weight:600;font-size:.9rem">${d.name}</div>
+        <div style="font-size:.72rem;color:var(--muted)">${d.team}</div>
+      </div>
+      <span style="margin-left:auto;font-size:.75rem;color:var(--muted)">${d.photo?'✓ Ma zdjęcie':'+ Dodaj'}</span>
+    `;
+    wrap.appendChild(row);
+  });
+}
+
+function openDriverPhotoModal(driverId){
+  const d=DRIVERS.find(x=>x.id===driverId);
+  if(!d) return;
+  document.getElementById('driverPhotoModalTitle').textContent=d.name;
+  document.getElementById('driverPhotoForm').innerHTML=`
+    ${d.photo?`<img src="${d.photo}" style="width:80px;height:80px;border-radius:50%;object-fit:cover;margin-bottom:1rem;border:2px solid var(--border)" alt="">`:''}
+    <div class="form-group">
+      <label class="form-label">URL zdjęcia</label>
+      <input type="text" class="form-input" id="dpUrl" value="${d.photo||''}" placeholder="https://...">
+    </div>
+    <div class="form-group">
+      <label class="form-label">lub prześlij z dysku</label>
+      <input type="file" accept="image/*" class="form-input" style="padding:.4rem" onchange="driverPhotoFromFile(this,'${driverId}')">
+    </div>
+    <button class="btn btn-red" style="width:100%" onclick="saveDriverPhoto('${driverId}')">💾 Zapisz zdjęcie</button>
+  `;
+  openModal('driverPhotoModal');
+}
+
+async function driverPhotoFromFile(input,driverId){
+  const file=input.files[0];if(!file)return;
+  const btn=document.querySelector('#driverPhotoModal .btn-red');
+  if(btn){btn.disabled=true;btn.textContent='⏳ Wysyłanie...';}
+  try {
+    const ext=file.name.split('.').pop();
+    const path=`drivers/${driverId}.${ext}`;
+    const {error:upErr}=await _sb.storage.from('photos').upload(path,file,{upsert:true,contentType:file.type});
+    if(upErr) throw upErr;
+    const {data}=_sb.storage.from('photos').getPublicUrl(path);
+    const url=data.publicUrl+'?t='+Date.now();
+    document.getElementById('dpUrl').value=url;
+    showToast('Zdjęcie przesłane — kliknij Zapisz','success');
+  } catch(e) {
+    console.error('Driver photo upload error:',e);
+    showToast('Błąd uploadu: '+e.message,'error');
+  } finally {
+    if(btn){btn.disabled=false;btn.textContent='💾 Zapisz zdjęcie';}
+  }
+}
+
+async function saveDriverPhoto(driverId){
+  const url=document.getElementById('dpUrl').value.trim();
+  const d=DRIVERS.find(x=>x.id===driverId);
+  if(d){d.photo=url;}
+  const savedDrivers=DRIVERS.map(x=>({id:x.id,photo:x.photo}));
+  await dbSet(K.drivers,savedDrivers);
+  closeModal('driverPhotoModal');
+  renderAdminDrivers();
+  showToast('Zdjęcie kierowcy zapisane ✓','success');
+}
+
+function renderAdminBonus(){
+  const races=db(K.races)||[];
+  const sel=document.getElementById('bonusRaceSelect');
+  if(sel) sel.innerHTML=races.map(r=>`<option value="${r.id}">${r.name}</option>`).join('');
+  const allBonus=db(K.bonus)||[];
+  const wrap=document.getElementById('bonusQList');
+  if(!wrap) return;
+  wrap.innerHTML='';
+  allBonus.forEach(q=>{
+    const race=races.find(r=>r.id===q.raceId);
+    const div=document.createElement('div');
+    div.style.cssText='background:var(--sur);border:1px solid var(--border);padding:.75rem 1rem;border-radius:4px;margin-bottom:.4rem;display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap';
+    div.innerHTML=`
+      <div>
+        <div style="font-weight:600;font-size:.88rem">🎯 ${q.text}</div>
+        <div style="font-size:.72rem;color:var(--muted)">${race?.name||q.raceId}</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" onclick="deleteBonusQ('${q.id}')">🗑</button>
+    `;
+    wrap.appendChild(div);
+  });
+}
+
+function addInlineBonusQ(raceId){
+  const input=document.getElementById('inlineBonusQ-'+raceId);
+  const text=input.value.trim();
+  if(!text){showToast('Wpisz treść pytania','error');return;}
+  const allBonus=db(K.bonus)||[];
+  allBonus.push({id:'bq_'+Date.now(),text,raceId,createdAt:new Date().toISOString()});
+  dbSet(K.bonus,allBonus);
+  input.value='';
+  renderAdminRaces();
+  showToast('Pytanie bonusowe dodane ✓','success');
+}
+
+function addBonusQuestion(){
+  const text=document.getElementById('newBonusQ').value.trim();
+  const raceId=document.getElementById('bonusRaceSelect').value;
+  if(!text||!raceId){showToast('Podaj pytanie i wyścig','error');return;}
+  const allBonus=db(K.bonus)||[];
+  allBonus.push({id:'bq_'+Date.now(),text,raceId,createdAt:new Date().toISOString()});
+  dbSet(K.bonus,allBonus);
+  document.getElementById('newBonusQ').value='';
+  renderAdminBonus();
+  showToast('Pytanie bonusowe dodane ✓','success');
+}
+
+async function deleteBonusQ(id){
+  if(!currentUser||currentUser.role!=='admin'){showToast('Brak uprawnień','error');return;}
+  const {error}=await _sb.rpc('admin_delete_bonus',{bonus_id:id});
+  if(error){showToast('Błąd: '+error.message,'error');return;}
+  _cache['f1t_bonus']=(_cache['f1t_bonus']||[]).filter(q=>q.id!==id);
+  renderAdminBonus();renderAdminRaces();showToast('Usunięto','success');
+}
+
+function renderAdminUsers(){
+  const users=db(K.users)||[];
+  
+  const cic=document.getElementById('currentInviteCode');
+  if(cic) cic.textContent=window._currentInviteCode||INVITE_CODE;
+  const wrap=document.getElementById('usersAdminList');
+  if(!wrap) return;
+  wrap.innerHTML='';
+  users.forEach(u=>{
+    const div=document.createElement('div');
+    div.style.cssText='background:var(--sur);border:1px solid var(--border);padding:.75rem 1rem;border-radius:4px;margin-bottom:.4rem;display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap';
+    div.innerHTML=`
+      <div style="display:flex;align-items:center;gap:.6rem">
+        ${u.photo?`<img src="${u.photo}" style="width:32px;height:32px;border-radius:50%;object-fit:cover">`:`<div style="width:32px;height:32px;border-radius:50%;background:var(--sur2);display:flex;align-items:center;justify-content:center;font-size:.9rem">${(u.dcNick||u.name||'?')[0]}</div>`}
+        <div>
+          <div style="font-weight:600;font-size:.88rem">${u.dcNick||u.name} <span class="user-role-badge ${u.role==='admin'?'role-admin':'role-typer'}">${u.role==='admin'?'ADMIN':'TYPER'}</span></div>
+          <div style="font-size:.7rem;color:var(--muted)">${u.email}${u.fortunaId?' | Fortuna: '+u.fortunaId:''}</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:.4rem">
+        <button class="btn btn-ghost btn-sm" onclick="toggleUserRole('${u.id}')">${u.role==='admin'?'→ Typer':'→ Admin'}</button>
+        <button class="btn btn-ghost btn-sm" onclick="unlockUserNick('${u.id}')" title="Odblokuj edycję nicków">🔓</button>
+      </div>
+    `;
+    wrap.appendChild(div);
+  });
+}
+
+async function toggleUserRole(userId){
+  if(!currentUser||currentUser.role!=='admin'){showToast('Brak uprawnień','error');return;}
+  const users=db(K.users)||[];
+  const u=users.find(x=>x.id===userId);
+  if(!u) return;
+  const newRole=u.role==='admin'?'typer':'admin';
+  const {error}=await _sb.rpc('admin_update_user_role',{target_id:userId,new_role:newRole});
+  if(error){showToast('Błąd: '+error.message,'error');return;}
+  u.role=newRole;
+  renderAdminUsers();showToast('Rola zmieniona','success');
+}
+
+function unlockUserNick(userId){
+  const users=db(K.users)||[];
+  const u=users.find(x=>x.id===userId);
+  if(u){
+    if(!confirm('Odblokować edycję nicków dla '+( u.dcNick||u.name)+'?')) return;
+    u.dcNick='';u.fortunaId='';
+    dbSet(K.users,users);
+    renderAdminUsers();
+    showToast('Nicki odblokowane — użytkownik może je teraz zmienić','success');
+  }
+}
+
+let _inviteCode = INVITE_CODE;
+
+function updateInviteCode(){
+  const val=document.getElementById('inviteCodeAdmin').value.trim().toUpperCase();
+  if(!val){showToast('Wpisz nowy kod','error');return;}
+  _inviteCode=val;
+  
+  window._currentInviteCode=val;
+  document.getElementById('currentInviteCode').textContent=val;
+  document.getElementById('inviteCodeAdmin').value='';
+  showToast('Kod zaproszenia zmieniony na: '+val,'success');
+}
+
+function openModal(id){document.getElementById(id).classList.add('open')}
+function closeModal(id){document.getElementById(id).classList.remove('open')}
+
+document.querySelectorAll('.modal-overlay').forEach(m=>{
+  m.addEventListener('click',e=>{if(e.target===m) m.classList.remove('open');});
+});
+
+function showToast(msg,type='success'){
+  const t=document.getElementById('toast');
+  t.textContent=msg;t.className='toast show '+(type==='error'?'error':'success');
+  clearTimeout(t._timer);t._timer=setTimeout(()=>t.classList.remove('show'),3000);
+}
+
+
+if(typeof doGoogleLogin!=='undefined') window.doGoogleLogin=doGoogleLogin;
+if(typeof logout!=='undefined') window.logout=logout;
+if(typeof goPage!=='undefined') window.goPage=goPage;
+if(typeof openModal!=='undefined') window.openModal=openModal;
+if(typeof closeModal!=='undefined') window.closeModal=closeModal;
+if(typeof showToast!=='undefined') window.showToast=showToast;
+if(typeof pickDriver!=='undefined') window.pickDriver=pickDriver;
+if(typeof pickRadio!=='undefined') window.pickRadio=pickRadio;
+if(typeof submitPicks!=='undefined') window.submitPicks=submitPicks;
+if(typeof toggleTeam!=='undefined') window.toggleTeam=toggleTeam;
+if(typeof toggleRaceAcc!=='undefined') window.toggleRaceAcc=toggleRaceAcc;
+if(typeof showPicks!=='undefined') window.showPicks=showPicks;
+if(typeof renderProfile!=='undefined') window.renderProfile=renderProfile;
+if(typeof saveProfile!=='undefined') window.saveProfile=saveProfile;
+if(typeof uploadAvatar!=='undefined') window.uploadAvatar=uploadAvatar;
+if(typeof lockProfileFields!=='undefined') window.lockProfileFields=lockProfileFields;
+if(typeof renderAdminPicks!=='undefined') window.renderAdminPicks=renderAdminPicks;
+if(typeof renderAdminRaces!=='undefined') window.renderAdminRaces=renderAdminRaces;
+if(typeof renderAdminResults!=='undefined') window.renderAdminResults=renderAdminResults;
+if(typeof renderAdminBonus!=='undefined') window.renderAdminBonus=renderAdminBonus;
+if(typeof renderAdminUsers!=='undefined') window.renderAdminUsers=renderAdminUsers;
+if(typeof renderAdminDrivers!=='undefined') window.renderAdminDrivers=renderAdminDrivers;
+if(typeof renderAdminDrivers!=='undefined') window.renderAdminDrivers=renderAdminDrivers;
+if(typeof addRace!=='undefined') window.addRace=addRace;
+if(typeof raceImgFromFile!=='undefined') window.raceImgFromFile=raceImgFromFile;
+if(typeof raceImgFileAdmin!=='undefined') window.raceImgFileAdmin=raceImgFileAdmin;
+if(typeof updateRaceImage!=='undefined') window.updateRaceImage=updateRaceImage;
+if(typeof updateRaceDeadline!=='undefined') window.updateRaceDeadline=updateRaceDeadline;
+if(typeof toggleRaceFinished!=='undefined') window.toggleRaceFinished=toggleRaceFinished;
+if(typeof deleteRace!=='undefined') window.deleteRace=deleteRace;
+if(typeof loadResultForm!=='undefined') window.loadResultForm=loadResultForm;
+if(typeof saveResults!=='undefined') window.saveResults=saveResults;
+if(typeof addBonusQuestion!=='undefined') window.addBonusQuestion=addBonusQuestion;
+if(typeof addInlineBonusQ!=='undefined') window.addInlineBonusQ=addInlineBonusQ;
+if(typeof deleteBonusQ!=='undefined') window.deleteBonusQ=deleteBonusQ;
+if(typeof toggleUserRole!=='undefined') window.toggleUserRole=toggleUserRole;
+if(typeof unlockUserNick!=='undefined') window.unlockUserNick=unlockUserNick;
+if(typeof updateInviteCode!=='undefined') window.updateInviteCode=updateInviteCode;
+if(typeof openDriverPhotoModal!=='undefined') window.openDriverPhotoModal=openDriverPhotoModal;
+if(typeof driverPhotoFromFile!=='undefined') window.driverPhotoFromFile=driverPhotoFromFile;
+if(typeof saveDriverPhoto!=='undefined') window.saveDriverPhoto=saveDriverPhoto;
+if(typeof renderRanking!=='undefined') window.renderRanking=renderRanking;
+if(typeof startCountdown!=='undefined') window.startCountdown=startCountdown;
+
+// ── Anti-tamper: block console access for typer-role users ──
+(function() {
+  function blockConsoleForTypers() {
+    if (typeof currentUser === 'undefined' || !currentUser) return;
+    if (currentUser.role === 'admin') return;
+    const noop = function() {};
+    const blocked = ['log','warn','info','error','debug','dir','table','trace','group','groupEnd'];
+    try {
+      blocked.forEach(m => { try { console[m] = noop; } catch(e) {} });
+      // Detect devtools open and reload
+      const threshold = 160;
+      setInterval(() => {
+        if (window.outerWidth - window.innerWidth > threshold ||
+            window.outerHeight - window.innerHeight > threshold) {
+          document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;background:#07070f;color:#E8002D;font-family:sans-serif;font-size:1.5rem;font-weight:700">🔒 Dostęp zablokowany</div>';
+          setTimeout(() => location.reload(), 1500);
+        }
+      }, 500);
+    } catch(e) {}
+  }
+  // Run after login
+  document.addEventListener('f1t_loggedin', blockConsoleForTypers);
+  window._triggerAntiTamper = blockConsoleForTypers;
+})();
+
+// ── Role guard: wrap all mutating admin functions ──
+(function(){
+  function adminOnly(name, fn) {
+    return function() {
+      if (!currentUser || currentUser.role !== 'admin') {
+        showToast('Brak uprawnień', 'error');
+        return;
+      }
+      return fn.apply(this, arguments);
+    };
+  }
+  const guarded = ['addRace','deleteRace','toggleRaceFinished','updateRaceImage',
+    'updateRaceDeadline','saveResults','addBonusQuestion','addInlineBonusQ',
+    'deleteBonusQ','toggleUserRole','unlockUserNick','updateInviteCode',
+    'saveDriverPhoto','driverPhotoFromFile','raceImgFileAdmin'];
+  guarded.forEach(name => {
+    if (typeof window[name] === 'function') {
+      window[name] = adminOnly(name, window[name]);
+    }
+  });
+})();
+
+// ── Expose only required functions to HTML onclick= handlers ──
+window.doGoogleLogin = doGoogleLogin;
+window.logout = logout;
+window.goPage = goPage;
+window.openModal = openModal;
+window.closeModal = closeModal;
+window.showToast = showToast;
+window.pickDriver = pickDriver;
+window.pickRadio = pickRadio;
+window.submitPicks = submitPicks;
+window.toggleTeam = toggleTeam;
+window.toggleRaceAcc = toggleRaceAcc;
+window.showPicks = showPicks;
+window.renderProfile = renderProfile;
+window.saveProfile = saveProfile;
+window.uploadAvatar = uploadAvatar;
+window.lockProfileFields = lockProfileFields;
+window.renderAdminPicks = renderAdminPicks;
+window.renderAdminRaces = renderAdminRaces;
+window.renderAdminResults = renderAdminResults;
+window.renderAdminBonus = renderAdminBonus;
+window.renderAdminUsers = renderAdminUsers;
+window.renderAdminDrivers = renderAdminDrivers;
+window.addRace = addRace;
+window.raceImgFromFile = raceImgFromFile;
+window.raceImgFileAdmin = raceImgFileAdmin;
+window.updateRaceImage = updateRaceImage;
+window.updateRaceDeadline = updateRaceDeadline;
+window.toggleRaceFinished = toggleRaceFinished;
+window.deleteRace = deleteRace;
+window.loadResultForm = loadResultForm;
+window.saveResults = saveResults;
+window.addBonusQuestion = addBonusQuestion;
+window.addInlineBonusQ = addInlineBonusQ;
+window.deleteBonusQ = deleteBonusQ;
+window.toggleUserRole = toggleUserRole;
+window.unlockUserNick = unlockUserNick;
+window.updateInviteCode = updateInviteCode;
+window.openDriverPhotoModal = openDriverPhotoModal;
+window.driverPhotoFromFile = driverPhotoFromFile;
+window.saveDriverPhoto = saveDriverPhoto;
+window.renderRanking = renderRanking;
+window.startCountdown = startCountdown;
+window.picks = picks;
+
+})();
+</script>
+</body>
+</html>
